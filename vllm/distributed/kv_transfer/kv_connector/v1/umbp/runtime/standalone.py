@@ -235,6 +235,10 @@ class _StandaloneSchedulerHandle(UMBPSchedulerHandle):
         self._last_failure_log = float("-inf")
         # 11-26 Crusoe overlay: every failed / timed-out call, read by UMBP-diag.
         self.diag_failures = 0
+        # 11-26 touch overlay: BatchTouch runs on its own thread, created on
+        # first use, so it never queues ahead of or behind a lookup.
+        self._touches: _DaemonTransferPool | None = None
+        self._touch_inflight: Future | None = None
 
     def _call(self, method: str, *args: Any) -> Any:
         with self._call_lock:
@@ -267,6 +271,38 @@ class _StandaloneSchedulerHandle(UMBPSchedulerHandle):
             return [None] * len(keys)
         return result
 
+    def supports_touch(self) -> bool:
+        """Whether this MORI client has BatchTouch (ROCm/mori #779)."""
+        return callable(getattr(self._client, "batch_touch", None))
+
+    def touch_async(
+        self, keys: Sequence[str], chunk_keys: int = 16384
+    ) -> Future[tuple[int, float]]:
+        """Tell the pool these keys were just used from a faster cache.
+
+        A recency hint: keys the pool does not hold are skipped, nothing is
+        read. MORI puts no deadline on it, so it never runs on the scheduler
+        thread. Resolves to (copies the pool moved, seconds).
+        """
+        client = self._client
+        if client is None:
+            raise RuntimeError("UMBP standalone scheduler client is closed")
+        batch_touch = client.batch_touch
+        keys = list(keys)
+
+        def run() -> tuple[int, float]:
+            start = time.monotonic()
+            moved = 0
+            for offset in range(0, len(keys), chunk_keys):
+                moved += int(batch_touch(keys[offset : offset + chunk_keys]))
+            return moved, time.monotonic() - start
+
+        if self._touches is None:
+            self._touches = _DaemonTransferPool(1, "umbp-standalone-touch")
+        future = self._touches.submit(run)
+        self._touch_inflight = future
+        return future
+
     def clear(self) -> bool:
         try:
             cleared = bool(self._call("clear"))
@@ -291,6 +327,14 @@ class _StandaloneSchedulerHandle(UMBPSchedulerHandle):
             # MORI's close() waits for every in-flight call.
             self._leave_open("a call to the server never returned")
             return
+        if self._touches is not None:
+            self._touches.shutdown(wait=False, cancel_futures=True)
+            touch = self._touch_inflight
+            if touch is not None:
+                wait_futures([touch], timeout=min(1.0, self._close_timeout_s))
+                if not touch.done():
+                    self._leave_open("a touch of the pool never returned")
+                    return
         release = threading.Thread(
             target=self._release_client, name="umbp-standalone-close", daemon=True
         )
