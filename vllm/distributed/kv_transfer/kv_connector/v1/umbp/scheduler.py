@@ -1614,7 +1614,13 @@ class UMBPStoreConnectorScheduler:
             return
 
         for group_id in self.kv_cache_config.prefix_cacheable_group_ids:
-            spec = self.kv_cache_config.kv_cache_groups[group_id].kv_cache_spec
+            # Unwrapped as eager stores do (_store_mask): a group of uniform
+            # full-attention specs (e.g. disable_hybrid_kv_cache_manager with
+            # mixed page sizes) is full attention, as upstream main's
+            # issubclass(group.manager_cls, FullAttentionManager) finds.
+            spec = _unwrap_store_spec(
+                self.kv_cache_config.kv_cache_groups[group_id].kv_cache_spec
+            )
             if not isinstance(spec, FullAttentionSpec) or group_id >= len(block_ids):
                 continue
             group_block_size = self.group_block_sizes[group_id]
