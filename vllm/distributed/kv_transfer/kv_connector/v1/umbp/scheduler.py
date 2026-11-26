@@ -5,11 +5,13 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from functools import lru_cache
+from functools import lru_cache, partial
 from itertools import islice
 from typing import Any, cast
 
@@ -70,6 +72,109 @@ logger = init_logger(__name__)
 _LAZY_RETRY_INITIAL_S = 0.1
 _LAZY_RETRY_MAX_S = 5.0
 _LAZY_RECHECK_S = 1.0
+
+# 11-26 Crusoe overlay (personal-handoff tp4-umbp-1125/RESULT-crusoe-1126.md).
+# store_mode (kv_connector_extra_config "store_mode", else env UMBP_VLLM_STORE_MODE):
+#   all        upstream: a request admitted with only a local (GPU prefix-cache) hit plans
+#              its whole context for store, so every turn re-puts the shared prefix;
+#   new        skip the local hit: store only blocks this engine computes (as SimpleCPUOffload
+#              eager); restored (pool) blocks keep the upstream residency check;
+#   new_exists as new, but local-hit blocks the pool no longer holds are stored again
+#              (residency lookup over the local hit, like the upstream restored-block check).
+_STORE_MODES = ("all", "new", "new_exists")
+# UMBP_VLLM_DIAG_S > 0: one INFO line per interval with scheduler-side counters / timings.
+_DIAG_S = float(os.environ.get("UMBP_VLLM_DIAG_S", "60"))
+
+
+class _Diag:
+    """Scheduler-side counters for the 11-26 analysis; logged every _DIAG_S."""
+
+    def __init__(self) -> None:
+        self.c: Counter = Counter()
+        self.mx: Counter = Counter()
+        self.t0 = time.monotonic()
+        # Set by the scheduler with lazy_offload: appends a "lazy:" section.
+        self.lazy = False
+
+    def add(self, name: str, value: float = 1) -> None:
+        self.c[name] += value
+
+    def ms(self, name: str, seconds: float) -> None:
+        ms = seconds * 1000.0
+        self.c[name + "_ms"] += ms
+        self.c[name + "_n"] += 1
+        if ms > self.mx[name]:
+            self.mx[name] = ms
+
+    def maybe_log(self, runtime: Any) -> None:
+        if _DIAG_S <= 0:
+            return
+        now = time.monotonic()
+        if now - self.t0 < _DIAG_S:
+            return
+        c, mx = self.c, self.mx
+        fails = getattr(runtime, "diag_failures", None)
+
+        def t(name: str) -> str:
+            n = c[name + "_n"]
+            return f"{name}=n{n:.0f}/sum{c[name + '_ms']:.0f}ms/max{mx[name]:.1f}ms"
+
+        lazy = ""
+        if self.lazy:
+            # walked = free-queue blocks examined (settled ones are skipped);
+            # plans = keys stored (window + pulled-in prefix-chain blocks);
+            # confirmed / settled / chain_blocks = cache sizes at log time.
+            lazy = " " + " ".join(
+                [t("lazy_scan"), t("lazy_lookup")]
+                + [
+                    f"lazy_{name}={c['lazy_' + name]:.0f}"
+                    for name in (
+                        "walked",
+                        "candidates",
+                        "lookup_keys",
+                        "plans",
+                        "window_blocks",
+                        "stored_ok",
+                        "store_failed",
+                        "unavailable",
+                        "backoff_skips",
+                        "rechecks",
+                        "confirmed",
+                        "settled",
+                        "chain_blocks",
+                    )
+                ]
+            )
+        logger.info(
+            "UMBP-diag %.1fs: %s %s %s %s new_reqs=%d local_hit_reqs=%d "
+            "local_hit_blocks=%d skipped_local_blocks=%d resident_checked_blocks=%d "
+            "resident_skipped_blocks=%d store_keys=%d store_reqs=%d decode_store_keys=%d "
+            "lookup_keys=%d slow_lookups(>=0.5s)=%d ext_hit_returns=%d ext_hit_tokens=%d "
+            "lookup_failures_total=%s%s",
+            now - self.t0,
+            t("meta"),
+            t("plan"),
+            t("lookup"),
+            t("resident"),
+            c["new_reqs"],
+            c["local_hit_reqs"],
+            c["local_hit_blocks"],
+            c["skipped_local_blocks"],
+            c["resident_checked_blocks"],
+            c["resident_skipped_blocks"],
+            c["store_keys"],
+            c["store_reqs"],
+            c["decode_store_keys"],
+            c["lookup_keys"],
+            c["slow_lookups"],
+            c["ext_hit_reqs"],
+            c["ext_hit_tokens"],
+            fails,
+            lazy,
+        )
+        self.c = Counter()
+        self.mx = Counter()
+        self.t0 = now
 
 
 @lru_cache(maxsize=8192)
@@ -285,6 +390,14 @@ class UMBPStoreConnectorScheduler:
         self.enable_lookup = bool(extra.get("enable_lookup", True))
         self.lookup_async = bool(extra.get("lookup_async", False))
         self.save_decode_cache = bool(extra.get("save_decode_cache", False))
+        self._store_mode = str(
+            extra.get("store_mode", os.environ.get("UMBP_VLLM_STORE_MODE", "all"))
+        )
+        if self._store_mode not in _STORE_MODES:
+            raise ValueError(f"store_mode must be one of {_STORE_MODES}")
+        # Local-hit tokens of requests whose first scheduled step only loaded.
+        self._deferred_local: dict[str, int] = {}
+        self._diag = _Diag()
         # A kv_consumer only restores from the pool, as with other store
         # connectors; it never offloads its own KV.
         self.store_enabled = getattr(transfer_config, "kv_role", None) != "kv_consumer"
@@ -434,6 +547,36 @@ class UMBPStoreConnectorScheduler:
             )
         )
         self._store_event_counter = 0
+        self._diag.lazy = self.lazy_offload
+        logger.info(
+            "UMBP scheduler (11-26 lazy overlay): lazy_offload=%s "
+            "lazy_offload_max_blocks=%d (%s) store_mode=%s save_decode_cache=%s "
+            "diag_interval=%ss groups=%s prefix_cacheable=%s",
+            self.lazy_offload,
+            self._lazy_target_blocks,
+            "configured" if configured_lazy_target is not None else "derived",
+            self._store_mode,
+            self.save_decode_cache,
+            _DIAG_S,
+            [
+                (
+                    type(group.kv_cache_spec).__name__,
+                    type(_unwrap_store_spec(group.kv_cache_spec)).__name__,
+                    self.group_block_sizes[group_id],
+                )
+                for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+            ],
+            list(kv_cache_config.prefix_cacheable_group_ids),
+        )
+        if self.lazy_offload and (
+            self._store_mode != "all" or self.save_decode_cache
+        ):
+            logger.warning(
+                "UMBP lazy_offload ignores store_mode=%s / save_decode_cache=%s: "
+                "lazy stores follow the GPU free queue, decode blocks included",
+                self._store_mode,
+                self.save_decode_cache,
+            )
 
     @staticmethod
     def _estimate_lazy_target_blocks(
@@ -476,7 +619,28 @@ class UMBPStoreConnectorScheduler:
         self.runtime = runtime
         self.codec = codec
 
+    def _timed_lookup(self, name: str, keys: Sequence[str]) -> Sequence[bool | None]:
+        assert self.runtime is not None
+        start = time.monotonic()
+        try:
+            return self.runtime.lookup(keys)
+        finally:
+            elapsed = time.monotonic() - start
+            self._diag.ms(name, elapsed)
+            self._diag.add("lookup_keys", len(keys))
+            if elapsed >= 0.5:
+                self._diag.add("slow_lookups")
+
     def get_num_new_matched_tokens(
+        self, request: Request, num_computed_tokens: int
+    ) -> tuple[int | None, bool]:
+        need, load_async = self._get_num_new_matched_tokens(request, num_computed_tokens)
+        if need:
+            self._diag.add("ext_hit_reqs")
+            self._diag.add("ext_hit_tokens", need)
+        return need, load_async
+
+    def _get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
     ) -> tuple[int | None, bool]:
         if not self.enable_lookup:
@@ -522,7 +686,10 @@ class UMBPStoreConnectorScheduler:
             if self.lookup_async:
                 self._pending_lookups[request.request_id] = _PendingLookup(
                     context,
-                    self._lookup_executor.submit(self.runtime.lookup, context.keys),
+                    # submit(fn, keys) as upstream, so executor fakes still fit.
+                    self._lookup_executor.submit(
+                        partial(self._timed_lookup, "lookup"), context.keys
+                    ),
                 )
                 return None, False
         else:
@@ -534,7 +701,7 @@ class UMBPStoreConnectorScheduler:
                 for hit in (
                     pending.future.result()
                     if pending is not None
-                    else self.runtime.lookup(context.keys)
+                    else self._timed_lookup("lookup", context.keys)
                 )
             ]
         except Exception as exc:
@@ -744,6 +911,30 @@ class UMBPStoreConnectorScheduler:
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
+        start = time.monotonic()
+        try:
+            return self._build_connector_meta(scheduler_output)
+        finally:
+            self._diag.ms("meta", time.monotonic() - start)
+            if self.lazy_offload:
+                c = self._diag.c
+                c["lazy_confirmed"] = len(self._lazy_confirmed)
+                c["lazy_settled"] = len(self._lazy_settled)
+                c["lazy_chain_blocks"] = len(self._lazy_prefix_chains_by_block)
+            self._diag.maybe_log(self.runtime)
+
+    def _local_skip_tokens(self, tracker: RequestTracker, computed_tokens: int) -> int:
+        """Tokens of an admission's local (GPU prefix-cache) hit."""
+        local = (
+            tracker.load_spec.local_tokens
+            if tracker.load_spec is not None
+            else computed_tokens
+        )
+        return local // self.hash_block_size * self.hash_block_size
+
+    def _build_connector_meta(
+        self, scheduler_output: SchedulerOutput
+    ) -> KVConnectorMetadata:
         meta = UMBPConnectorMetadata(async_load=self.load_async)
         reserved_store_keys = {
             key for event in self._store_events.values() for key in event.iter_keys()
@@ -753,16 +944,27 @@ class UMBPStoreConnectorScheduler:
             self._load_specs.pop(request_id, None)
             self._request_trackers.pop(request_id, None)
             self._requests.pop(request_id, None)
+            self._deferred_local.pop(request_id, None)
             pending = self._pending_lookups.pop(request_id, None)
             if pending is not None:
                 pending.future.cancel()
         for request in scheduler_output.scheduled_new_reqs:
             load_plans = self._pending_loads.pop(request.req_id, [])
             self._load_specs.pop(request.req_id, None)
+            self._diag.add("new_reqs")
             if load_plans:
                 meta.load_requests[request.req_id] = load_plans
+                # Stores start on a later (cached) step; keep this admission's
+                # local hit for it.
+                self._deferred_local[request.req_id] = self._local_skip_tokens(
+                    self._tracker_for_request(request.req_id),
+                    request.num_computed_tokens,
+                )
             else:
                 tracker = self._tracker_for_request(request.req_id)
+                local_tokens = self._local_skip_tokens(
+                    tracker, request.num_computed_tokens
+                )
                 total_tokens = (
                     request.num_computed_tokens
                     + scheduler_output.num_scheduled_tokens[request.req_id]
@@ -785,6 +987,7 @@ class UMBPStoreConnectorScheduler:
                         total_tokens,
                         block_ids_override=selected_block_ids,
                         skip_keys=reserved_store_keys,
+                        local_tokens=local_tokens,
                     )
                 )
                 logger.debug(
@@ -797,6 +1000,8 @@ class UMBPStoreConnectorScheduler:
                 if store_plans:
                     meta.store_requests[request.req_id] = store_plans
                     reserved_store_keys.update(store_plans.keys)
+                    self._diag.add("store_reqs")
+                    self._diag.add("store_keys", len(store_plans.keys))
 
         block_state = getattr(scheduler_output, "kv_connector_block_state", None)
         cached_reqs = scheduler_output.scheduled_cached_reqs
@@ -818,6 +1023,7 @@ class UMBPStoreConnectorScheduler:
                     if not is_prefill and not self.save_decode_cache:
                         continue
                     new_block_ids = cached_reqs.new_block_ids[request_index]
+                    local_tokens = self._deferred_local.pop(request_id, 0)
                     if new_block_ids:
                         selected = tuple(
                             new_block_ids[group_id]
@@ -827,6 +1033,9 @@ class UMBPStoreConnectorScheduler:
                         )
                         if request_id in resumed_ids:
                             cached_tracker.replace_blocks(selected)
+                            local_tokens = self._local_skip_tokens(
+                                cached_tracker, num_computed_tokens
+                            )
                         else:
                             cached_tracker.update_blocks(selected)
                     # The appended table keeps blocks core has since freed, such
@@ -858,10 +1067,14 @@ class UMBPStoreConnectorScheduler:
                         total_tokens,
                         block_ids_override=cached_tracker.block_ids,
                         skip_keys=reserved_store_keys,
+                        local_tokens=local_tokens,
                     )
                     if store_plans:
                         meta.store_requests[request_id] = store_plans
                         reserved_store_keys.update(store_plans.keys)
+                        self._diag.add("store_keys", len(store_plans.keys))
+                        if not is_prefill:
+                            self._diag.add("decode_store_keys", len(store_plans.keys))
 
         # Async loads are admitted without scheduling model tokens, so those
         # requests are absent from both scheduled request collections above.
@@ -912,6 +1125,8 @@ class UMBPStoreConnectorScheduler:
             ):
                 self._lazy_scan_pending = True
             now = time.monotonic()
+            if now < self._lazy_retry_at or now < self._lazy_store_retry_at:
+                self._diag.add("lazy_backoff_skips")
             if now >= self._lazy_retry_at and now >= self._lazy_store_retry_at:
                 lazy_plans, lazy_window, lookup_succeeded = (
                     self._prepare_lazy_store_plans()
@@ -960,6 +1175,20 @@ class UMBPStoreConnectorScheduler:
         self,
     ) -> tuple[list[BlockTransferPlan], tuple[int, ...], bool]:
         """Return plans, their blocks found in the window, and lookup success."""
+        start = time.monotonic()
+        try:
+            plans, window, ok = self._prepare_lazy_store_plans_impl()
+        finally:
+            self._diag.ms("lazy_scan", time.monotonic() - start)
+        self._diag.add("lazy_plans", len(plans))
+        self._diag.add("lazy_window_blocks", len(window))
+        if not ok:
+            self._diag.add("lazy_unavailable")
+        return plans, window, ok
+
+    def _prepare_lazy_store_plans_impl(
+        self,
+    ) -> tuple[list[BlockTransferPlan], tuple[int, ...], bool]:
         pool = self._gpu_block_pool
         if (
             pool is None
@@ -976,6 +1205,8 @@ class UMBPStoreConnectorScheduler:
         if not self._lazy_scan_pending and not recheck:
             return [], (), True
         self._lazy_scan_pending = False
+        if recheck:
+            self._diag.add("lazy_rechecks")
         candidates: list[_LazyCandidate] = []
         seen_keys: set[str] = set()
         observed_keys: set[str] = set()
@@ -1083,6 +1314,8 @@ class UMBPStoreConnectorScheduler:
             tuple(sorted(visited_by_group.items())),
             len(candidates),
         )
+        self._diag.add("lazy_walked", len(walked))
+        self._diag.add("lazy_candidates", len(candidates))
         if recheck:
             # Settled blocks skip the walk above, so only a full scan sees
             # every key still in the window and can bound the cache.
@@ -1105,11 +1338,15 @@ class UMBPStoreConnectorScheduler:
         # compete with the engine loop can stall into a false "unavailable".
         # Confirmed keys make this lookup small except for the periodic
         # recheck.
+        lookup_start = time.monotonic()
         try:
             hits = list(self.runtime.lookup(keys))
         except Exception as exc:
             logger.warning("UMBP lazy residency lookup failed: %s", exc)
             return [], (), False
+        finally:
+            self._diag.ms("lazy_lookup", time.monotonic() - lookup_start)
+            self._diag.add("lazy_lookup_keys", len(keys))
         plans, ok = self._lazy_plans_for_hits(candidates, hits)
         if ok:
             self._settle_lazy_blocks(walked)
@@ -1229,8 +1466,10 @@ class UMBPStoreConnectorScheduler:
             if (plan.group_id, plan.block_hash) in event.result.failed_objects:
                 failed = True
                 self._lazy_confirmed.pop(plan.key, None)
+                self._diag.add("lazy_store_failed")
             else:
                 self._lazy_confirmed[plan.key] = (plan.block_id, plan.block_hash)
+                self._diag.add("lazy_stored_ok")
         if not failed:
             self._lazy_store_failures = 0
             self._lazy_store_retry_at = 0.0
@@ -1390,8 +1629,31 @@ class UMBPStoreConnectorScheduler:
         token_count: int,
         block_ids_override: tuple[list[int], ...] | None = None,
         skip_keys: set[str] | None = None,
+        local_tokens: int = 0,
     ) -> BlockStoreBatch:
         """Describe full blocks produced by a scheduled prefill."""
+        start = time.monotonic()
+        try:
+            return self._store_plans_impl(
+                request,
+                tracker,
+                token_count,
+                block_ids_override,
+                skip_keys,
+                local_tokens,
+            )
+        finally:
+            self._diag.ms("plan", time.monotonic() - start)
+
+    def _store_plans_impl(
+        self,
+        request: Any,
+        tracker: RequestTracker,
+        token_count: int,
+        block_ids_override: tuple[list[int], ...] | None,
+        skip_keys: set[str] | None,
+        local_tokens: int,
+    ) -> BlockStoreBatch:
         request_id = getattr(request, "request_id", None) or request.req_id
         if self.codec is None:
             return BlockStoreBatch([], [], [], [], [], [], [], request_id)
@@ -1399,6 +1661,20 @@ class UMBPStoreConnectorScheduler:
         # Scheduled speculative tokens are not yet verified and have no block
         # hash; a block is storable only once its hash exists.
         token_count = min(token_count, len(request.block_hashes) * self.hash_block_size)
+        resident_tokens = (
+            tracker.load_spec.external_tokens if tracker.load_spec is not None else 0
+        )
+        if local_tokens > 0:
+            self._diag.add("local_hit_reqs")
+            self._diag.add("local_hit_blocks", local_tokens // self.block_size)
+            if self._store_mode == "new":
+                # The local hit was stored when it was computed (or restored).
+                skipped = max(0, local_tokens - tracker.saved_tokens)
+                self._diag.add("skipped_local_blocks", skipped // self.block_size)
+                tracker.saved_tokens = max(tracker.saved_tokens, local_tokens)
+            elif self._store_mode == "new_exists":
+                # Store only the local-hit blocks the pool has lost.
+                resident_tokens = max(resident_tokens, local_tokens)
         previous_saved_tokens = tracker.saved_tokens
         # Hash-aligned rather than block-aligned: a group with smaller blocks
         # than the largest must not wait for that group's block to fill.
@@ -1434,9 +1710,9 @@ class UMBPStoreConnectorScheduler:
         }
         resident_blocks = (
             self._restored_store_blocks(
-                request, block_ranges, tracker.load_spec.external_tokens, block_groups
+                request, block_ranges, resident_tokens, block_groups
             )
-            if tracker.load_spec is not None
+            if resident_tokens > 0
             else {}
         )
         for group_id, block_ids in zip(group_ids, block_groups):
@@ -1525,7 +1801,7 @@ class UMBPStoreConnectorScheduler:
         if not keys:
             return {}
         try:
-            hits = list(self.runtime.lookup(keys))
+            hits = list(self._timed_lookup("resident", keys))
         except Exception as exc:
             logger.debug("UMBP store residency check failed: %s", exc)
             return {}
@@ -1543,6 +1819,8 @@ class UMBPStoreConnectorScheduler:
                 )
             }
             offset += len(indices) * ranks
+            self._diag.add("resident_checked_blocks", len(indices))
+            self._diag.add("resident_skipped_blocks", len(resident[group_id]))
         return resident
 
     def _store_mask(
