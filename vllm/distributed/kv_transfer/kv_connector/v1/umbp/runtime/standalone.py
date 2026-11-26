@@ -233,6 +233,8 @@ class _StandaloneSchedulerHandle(UMBPSchedulerHandle):
         self._call_lock = threading.Lock()
         self._unanswered: Future | None = None
         self._last_failure_log = float("-inf")
+        # 11-26 Crusoe overlay: every failed / timed-out call, read by UMBP-diag.
+        self.diag_failures = 0
 
     def _call(self, method: str, *args: Any) -> Any:
         with self._call_lock:
@@ -315,6 +317,7 @@ class _StandaloneSchedulerHandle(UMBPSchedulerHandle):
         )
 
     def _log_failure(self, operation: str, exc: Exception) -> None:
+        self.diag_failures += 1
         now = time.monotonic()
         if now - self._last_failure_log >= _FAILURE_LOG_INTERVAL_S:
             self._last_failure_log = now
