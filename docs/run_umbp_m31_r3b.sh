@@ -34,6 +34,7 @@ env UMBP_STANDALONE_ADDRESS=$EP UMBP_DRAM_CAPACITY=$DRAM_BYTES UMBP_DRAM_USE_HUG
     UMBP_BACKEND_POLICY=$POLICY UMBP_SSD_SEGMENT_SIZE=$SEGMENT_BYTES \
     UMBP_EMBEDDED_DRAM_PAGE_SIZE=65536 UMBP_DISTRIBUTED_DRAM_PAGE_SIZE=65536 \
     UMBP_SSD_DURABILITY=relaxed UMBP_SSD_DIRECT_IO=1 UMBP_SSD_VERIFY_CRC=1 \
+    UMBP_DISTRIBUTED_CACHE_REMOTE_FETCHES=0 UMBP_DISTRIBUTED_RANGED_LOCALITY_PREFETCH=0 \
     LD_LIBRARY_PATH=$P:${LD_LIBRARY_PATH:-} \
     $P/umbp_standalone_server $EP > $POOL_LOG 2>&1 &
 pool=$!
@@ -48,6 +49,7 @@ echo "UMBP pool listening (pid $pool, log $POOL_LOG)"
 # 3) vLLM (official M3.1 recipe flags; changed: --gpu-memory-utilization, --kv-transfer-config, VLLM_KV_CACHE_LAYOUT)
 export VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1 VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS=0 \
        VLLM_USE_V2_MODEL_RUNNER=1 VLLM_USE_BREAKABLE_CUDAGRAPH=1 \
+       DEBUG_HIP_DYNAMIC_QUEUES=0 DEBUG_HIP_IGNORE_STREAM_PRIORITY=0 PYTHONHASHSEED=0 \
        VLLM_KV_CACHE_LAYOUT=BLHNC UMBP_COALESCE_RANGES=1
 SPEC='{"method":"dspark","num_speculative_tokens":3,"attention_backend":"TRITON_ATTN","kv_cache_dtype":"fp8"}'
 [ "$BENCH" = 1 ] && SPEC='{"method":"dspark","num_speculative_tokens":3,"attention_backend":"TRITON_ATTN","kv_cache_dtype":"fp8","draft_sample_method":"probabilistic","rejection_sample_method":"synthetic","synthetic_acceptance_length":2.88}'
@@ -61,6 +63,7 @@ exec vllm serve "$MODEL" --host 0.0.0.0 --port $PORT --served-model-name m \
   --moe-backend aiter --disable-hybrid-kv-cache-manager --enable-prefix-caching \
   --max-model-len 1048576 --max-num-batched-tokens 32768 \
   --compilation-config '{"max_cudagraph_capture_size":2048}' \
+  --renderer-num-workers 8 --enable-prompt-tokens-details --disable-uvicorn-access-log \
   --speculative-config "$SPEC" \
   --max-num-seqs $MAX_NUM_SEQS --enable-batch-sharded-sampling \
   --enable-dbo --dbo-prefill-token-threshold 16384 --dbo-decode-token-threshold 32768 \
