@@ -97,6 +97,14 @@ _DIAG_S = float(os.environ.get("UMBP_VLLM_DIAG_S", "60"))
 # only counted.
 _TOUCH_RECENT_MAX = 65536
 _TOUCH_LOG_INTERVAL_S = 60.0
+# 11-30 prefetch overlay (pd9n umbp-ovpf). prefetch_on_enqueue (kv_connector_extra_config,
+# default false): when a request is enqueued (Scheduler.add_request ->
+# connector.on_new_request), the pool keys (every rank's) of its prompt blocks go to
+# MORI BatchPrefetch (ROCm/mori #823), so the pool stages SSD-resident objects in DRAM
+# while the request waits; the later lookup / load is unchanged. Off: no change at all.
+#   prefetch_max_pending_keys  keys queued behind an in-flight hint; oldest dropped (65536)
+#   prefetch_batch_keys        keys per BatchPrefetch call (4096)
+# One hint is in flight at a time, on the runtime's own thread; failures are only counted.
 
 
 class _Diag:
@@ -110,6 +118,8 @@ class _Diag:
         self.lazy = False
         # Set with touch_gpu_hits: appends the touch_* fields.
         self.touch = False
+        # Set with prefetch_on_enqueue: appends the prefetch_* fields.
+        self.prefetch = False
 
     def add(self, name: str, value: float = 1) -> None:
         self.c[name] += value
@@ -176,6 +186,29 @@ class _Diag:
                         "calls",
                         "keys",
                         "moved",
+                        "failed",
+                        "dropped_keys",
+                        "busy_steps",
+                        "errors",
+                        "pending",
+                        "inflight",
+                    )
+                ]
+            )
+        if self.prefetch:
+            # queue = scheduler-thread time deriving keys on enqueue; prefetch =
+            # BatchPrefetch calls (runtime thread); admitted = keys the pool took
+            # (already-DRAM / queued / absent keys are skipped).
+            lazy += " " + " ".join(
+                [t("prefetch_queue"), t("prefetch")]
+                + [
+                    f"prefetch_{name}={c['prefetch_' + name]:.0f}"
+                    for name in (
+                        "reqs",
+                        "queued_keys",
+                        "calls",
+                        "keys",
+                        "admitted",
                         "failed",
                         "dropped_keys",
                         "busy_steps",
@@ -460,6 +493,27 @@ class UMBPStoreConnectorScheduler:
         # None until the bound runtime is probed for touch support.
         self._touch_supported: bool | None = None
         self._touch_last_log = float("-inf")
+        self._prefetch_on_enqueue = bool(extra.get("prefetch_on_enqueue", False))
+        self._prefetch_max_pending = extra.get("prefetch_max_pending_keys", 65536)
+        self._prefetch_batch_keys = extra.get("prefetch_batch_keys", 4096)
+        for name, value in (
+            ("prefetch_max_pending_keys", self._prefetch_max_pending),
+            ("prefetch_batch_keys", self._prefetch_batch_keys),
+        ):
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"{name} must be a positive integer")
+        self._prefetch_pending: list[str] = []
+        self._prefetch_future: Future | None = None
+        self._prefetch_supported: bool | None = None
+        self._prefetch_last_log = float("-inf")
+        self._diag.prefetch = self._prefetch_on_enqueue
+        if self._prefetch_on_enqueue:
+            logger.info(
+                "UMBP scheduler (11-30 prefetch overlay): prefetch_on_enqueue=True "
+                "prefetch_max_pending_keys=%d prefetch_batch_keys=%d",
+                self._prefetch_max_pending,
+                self._prefetch_batch_keys,
+            )
         self._diag.touch = self._touch_gpu_hits
         if self._touch_gpu_hits:
             logger.info(
@@ -702,6 +756,96 @@ class UMBPStoreConnectorScheduler:
             self._diag.add("lookup_keys", len(keys))
             if elapsed >= 0.5:
                 self._diag.add("slow_lookups")
+
+    def on_new_request(self, request: Request) -> None:
+        """11-30 prefetch overlay: queue a newly enqueued request's pool keys."""
+        if not self._prefetch_on_enqueue or self._prefetch_supported is False:
+            return
+        if self.runtime is None or self.codec is None or not self.enable_lookup:
+            return
+        start = time.monotonic()
+        try:
+            hashes = tuple(request.block_hashes)
+            align = (
+                self.hash_block_size if self.enable_partial_hash_hits else self.block_size
+            )
+            if not hashes or request.num_tokens < align:
+                return
+            keys = self._build_lookup_context(request, 0, hashes).keys
+            if not keys:
+                return
+            self._diag.add("prefetch_reqs")
+            self._diag.add("prefetch_queued_keys", len(keys))
+            self._prefetch_pending.extend(keys)
+            overflow = len(self._prefetch_pending) - self._prefetch_max_pending
+            if overflow > 0:
+                del self._prefetch_pending[:overflow]
+                self._diag.add("prefetch_dropped_keys", overflow)
+        except Exception as exc:
+            self._diag.add("prefetch_errors")
+            now = time.monotonic()
+            if now - self._prefetch_last_log >= _TOUCH_LOG_INTERVAL_S:
+                self._prefetch_last_log = now
+                logger.warning(
+                    "UMBP prefetch_on_enqueue: no keys for request %s: %s",
+                    request.request_id,
+                    exc,
+                )
+        finally:
+            self._diag.ms("prefetch_queue", time.monotonic() - start)
+
+    def _prefetch_runtime_supported(self) -> bool:
+        if self._prefetch_supported is None:
+            runtime = self.runtime
+            reason = None
+            if not callable(getattr(runtime, "prefetch_async", None)):
+                reason = f"the {type(runtime).__name__} runtime cannot prefetch"
+            else:
+                supports = getattr(runtime, "supports_prefetch", None)
+                if callable(supports) and not supports():
+                    reason = "the MORI client has no batch_prefetch (ROCm/mori #823)"
+            self._prefetch_supported = reason is None
+            if reason is not None:
+                self._prefetch_pending.clear()
+                logger.warning("UMBP prefetch_on_enqueue is disabled: %s", reason)
+            else:
+                logger.info("UMBP prefetch_on_enqueue: the pool supports BatchPrefetch")
+        return self._prefetch_supported
+
+    def _flush_prefetch(self) -> None:
+        """Send the queued prefetch keys unless a hint is still in flight."""
+        try:
+            future = self._prefetch_future
+            if future is not None:
+                if not future.done():
+                    if self._prefetch_pending:
+                        self._diag.add("prefetch_busy_steps")
+                    return
+                self._prefetch_future = None
+                try:
+                    admitted, elapsed = future.result()
+                except Exception as exc:
+                    self._diag.add("prefetch_failed")
+                    now = time.monotonic()
+                    if now - self._prefetch_last_log >= _TOUCH_LOG_INTERVAL_S:
+                        self._prefetch_last_log = now
+                        logger.warning("UMBP prefetch hint failed: %s", exc)
+                else:
+                    self._diag.ms("prefetch", elapsed)
+                    self._diag.add("prefetch_admitted", admitted)
+            if not self._prefetch_pending or self.runtime is None:
+                return
+            if not self._prefetch_runtime_supported():
+                return
+            keys, self._prefetch_pending = self._prefetch_pending, []
+            self._diag.add("prefetch_calls")
+            self._diag.add("prefetch_keys", len(keys))
+            self._prefetch_future = self.runtime.prefetch_async(  # type: ignore[attr-defined]
+                keys, self._prefetch_batch_keys
+            )
+        except Exception as exc:
+            self._diag.add("prefetch_failed")
+            logger.warning("UMBP prefetch hint not sent: %s", exc)
 
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
@@ -1011,6 +1155,14 @@ class UMBPStoreConnectorScheduler:
                 c["touch_pending"] = len(self._touch_pending)
                 c["touch_inflight"] = int(
                     self._touch_future is not None and not self._touch_future.done()
+                )
+            if self._prefetch_on_enqueue:
+                self._flush_prefetch()
+                c = self._diag.c
+                c["prefetch_pending"] = len(self._prefetch_pending)
+                c["prefetch_inflight"] = int(
+                    self._prefetch_future is not None
+                    and not self._prefetch_future.done()
                 )
             self._diag.maybe_log(self.runtime)
 
