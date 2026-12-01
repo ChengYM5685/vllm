@@ -159,3 +159,13 @@ agentx profile --url http://127.0.0.1:8100 --model m \
   --server-metrics http://127.0.0.1:8100/metrics \
   --public-dataset semianalysis_cc_traces_weka_062126
 ```
+
+## One-shot launch script
+
+`docs/run_umbp_m31_r3b.sh` does all three steps (policy JSON, UMBP pool, vllm serve):
+
+```bash
+MODEL=/path/to/MiniMax-M3.1-Flash-Quark-MXFP4 SSD_DIR=/path/on/xfs bash docs/run_umbp_m31_r3b.sh
+```
+
+Set `BENCH=1` to reproduce the InferenceX AgentX numbers (fixed synthetic acceptance 2.88). Other knobs (GPUS, PORT, MAX_NUM_SEQS, GPU_MEM, DRAM/SSD sizes, shards, staging, segment) are listed at the top of the script.
