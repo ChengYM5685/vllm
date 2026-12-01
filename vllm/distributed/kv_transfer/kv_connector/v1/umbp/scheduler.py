@@ -69,6 +69,10 @@ logger = init_logger(__name__)
 _LAZY_RETRY_INITIAL_S = 0.1
 _LAZY_RETRY_MAX_S = 5.0
 _LAZY_RECHECK_S = 1.0
+# prefetch_on_enqueue: keys queued behind an in-flight prefetch; the oldest
+# are dropped beyond it.
+_PREFETCH_MAX_PENDING_KEYS = 65536
+_PREFETCH_FAILURE_LOG_INTERVAL_S = 60.0
 
 
 @lru_cache(maxsize=8192)
@@ -282,6 +286,15 @@ class UMBPStoreConnectorScheduler:
         self.enable_lookup = bool(extra.get("enable_lookup", True))
         self.lookup_async = bool(extra.get("lookup_async", False))
         self.save_decode_cache = bool(extra.get("save_decode_cache", False))
+        # A newly enqueued request's prompt objects are staged in the pool's
+        # local DRAM (from its SSD tier or a peer) while the request waits, so
+        # the later load does not read them from there.
+        self.prefetch_on_enqueue = self.enable_lookup and bool(
+            extra.get("prefetch_on_enqueue", False)
+        )
+        self._prefetch_pending: list[str] = []
+        self._prefetch_future: Future[int] | None = None
+        self._prefetch_last_failure_log = float("-inf")
         # A kv_consumer only restores from the pool, as with other store
         # connectors; it never offloads its own KV.
         self.store_enabled = getattr(transfer_config, "kv_role", None) != "kv_consumer"
@@ -456,6 +469,29 @@ class UMBPStoreConnectorScheduler:
     ) -> None:
         self.runtime = runtime
         self.codec = codec
+
+    def on_new_request(self, request: Request) -> None:
+        """Queue the pool keys of a new request's prompt for prefetch."""
+        if not self.prefetch_on_enqueue or self.runtime is None or self.codec is None:
+            return
+        hashes = tuple(request.block_hashes)
+        align = (
+            self.hash_block_size if self.enable_partial_hash_hits else self.block_size
+        )
+        if not hashes or request.num_tokens < align:
+            return
+        try:
+            # Every rank's keys of the objects a lookup would ask for.
+            keys = self._build_lookup_context(request, 0, hashes).keys
+        except Exception as exc:
+            # A hint must never fail an enqueue.
+            self._log_prefetch_failure(exc)
+            return
+        if keys:
+            self._prefetch_pending.extend(keys)
+            overflow = len(self._prefetch_pending) - _PREFETCH_MAX_PENDING_KEYS
+            if overflow > 0:
+                del self._prefetch_pending[:overflow]
 
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
@@ -987,7 +1023,48 @@ class UMBPStoreConnectorScheduler:
                         self._gpu_block_pool.blocks[block_id]
                         for block_id in dict.fromkeys(plan.block_id for plan in plans)
                     )
+        if self.prefetch_on_enqueue:
+            self._flush_prefetch()
         return meta
+
+    def _flush_prefetch(self) -> None:
+        """Send the queued keys unless the previous prefetch is still running."""
+        future = self._prefetch_future
+        if future is not None:
+            if not future.done():
+                return
+            self._prefetch_future = None
+            try:
+                queued = future.result()
+            except Exception as exc:
+                self._log_prefetch_failure(exc)
+            else:
+                logger.debug("UMBP prefetch staged or queued %d keys", queued)
+        if not self._prefetch_pending or self.runtime is None:
+            return
+        keys, self._prefetch_pending = self._prefetch_pending, []
+        prefetch = getattr(self.runtime, "prefetch_async", None)
+        try:
+            future = prefetch(keys) if callable(prefetch) else None
+        except Exception as exc:
+            self._log_prefetch_failure(exc)
+            return
+        if future is None:
+            self.prefetch_on_enqueue = False
+            logger.warning(
+                "UMBP prefetch_on_enqueue is disabled: the %s runtime cannot "
+                "prefetch (needs the standalone runtime and a MORI client with "
+                "batch_prefetch)",
+                type(self.runtime).__name__,
+            )
+            return
+        self._prefetch_future = future
+
+    def _log_prefetch_failure(self, exc: Exception) -> None:
+        now = time.monotonic()
+        if now - self._prefetch_last_failure_log >= _PREFETCH_FAILURE_LOG_INTERVAL_S:
+            self._prefetch_last_failure_log = now
+            logger.warning("UMBP prefetch on enqueue failed: %s", exc)
 
     def _prepare_lazy_store_plans(
         self,
@@ -2070,6 +2147,7 @@ class UMBPStoreConnectorScheduler:
         self._lazy_prefix_chains_by_block.clear()
         cleared = True if self.runtime is None else self.runtime.clear()
         if cleared:
+            self._prefetch_pending.clear()
             self._event_objects.clear()
             self._pending_event_objects.clear()
             if self._event_lookup is not None:

@@ -46,6 +46,8 @@ _BLOCKED_CACHE_S = 0.001
 
 _UNIX_SCHEME = "unix://"
 _FAILURE_LOG_INTERVAL_S = 30.0
+# Keys per BatchPrefetch call.
+_PREFETCH_BATCH_KEYS = 4096
 
 # Registered KV storages of a client left open at shutdown. The service may
 # still read or write them once it resumes, so they live until process exit.
@@ -236,6 +238,10 @@ class _StandaloneSchedulerHandle(UMBPSchedulerHandle):
         self._call_lock = threading.Lock()
         self._unanswered: Future | None = None
         self._last_failure_log = float("-inf")
+        # BatchPrefetch gets its own thread, created on first use, so a
+        # prefetch never queues ahead of or behind a lookup.
+        self._prefetches: _DaemonTransferPool | None = None
+        self._prefetch_in_flight: Future | None = None
 
     def _call(self, method: str, *args: Any) -> Any:
         with self._call_lock:
@@ -268,6 +274,27 @@ class _StandaloneSchedulerHandle(UMBPSchedulerHandle):
             return [None] * len(keys)
         return result
 
+    def prefetch_async(self, keys: Sequence[str]) -> Future[int] | None:
+        batch_prefetch = getattr(self._client, "batch_prefetch", None)
+        if not callable(batch_prefetch):
+            # MORI clients before BatchPrefetch (ROCm/mori#823).
+            return None
+        keys = list(keys)
+
+        def prefetch() -> int:
+            queued = 0
+            for start in range(0, len(keys), _PREFETCH_BATCH_KEYS):
+                queued += int(
+                    batch_prefetch(keys[start : start + _PREFETCH_BATCH_KEYS])
+                )
+            return queued
+
+        if self._prefetches is None:
+            self._prefetches = _DaemonTransferPool(1, "umbp-standalone-prefetch")
+        future = self._prefetches.submit(prefetch)
+        self._prefetch_in_flight = future
+        return future
+
     def clear(self) -> bool:
         try:
             cleared = bool(self._call("clear"))
@@ -292,6 +319,14 @@ class _StandaloneSchedulerHandle(UMBPSchedulerHandle):
             # MORI's close() waits for every in-flight call.
             self._leave_open("a call to the server never returned")
             return
+        if self._prefetches is not None:
+            self._prefetches.shutdown(wait=False, cancel_futures=True)
+            prefetch = self._prefetch_in_flight
+            if prefetch is not None:
+                wait_futures([prefetch], timeout=min(1.0, self._close_timeout_s))
+                if not prefetch.done():
+                    self._leave_open("a prefetch from the pool never returned")
+                    return
         release = threading.Thread(
             target=self._release_client, name="umbp-standalone-close", daemon=True
         )

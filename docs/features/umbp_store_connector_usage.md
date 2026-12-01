@@ -93,6 +93,7 @@ vllm serve <model> \
 | `startup_timeout_ms` | `30000` | How long a client waits for the server at startup. |
 | `lookup_timeout_ms` | `1000` | Deadline for each lookup, enforced by vLLM. A lookup past it is a cache miss, and later lookups miss at once until the server answers it. Also passed to MORI bindings that expose this option. |
 | `dedup_tp_replicated_kv` | `true` | Store KV that is identical on every TP rank once, written by TP rank 0 and loaded by every rank. It applies to cache groups whose layers all set `max_tp_shards=1`, such as MLA latents, when TP > 1 without context parallelism. |
+| `prefetch_on_enqueue` | `false` | When a request is added, send the pool keys of its whole prompt to MORI `batch_prefetch`, so the server stages objects held on its SSD tier or by a peer in its local DRAM while the request waits. Keys go out once per step, one call in flight. Needs a MORI build with `batch_prefetch`; otherwise the option is disabled with a warning. It helps only when requests queue and the hits come from SSD; keys the GPU prefix cache already holds are sent too. |
 
 The connector never launches the server. Since the server owns the pool, the
 connector rejects `capacity_bytes`, `total_capacity_bytes`, and `dram_*`

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from concurrent.futures import Future
 from typing import Protocol
 
 import torch
@@ -27,6 +28,15 @@ class UMBPSchedulerHandle(Protocol):
 
     def clear(self) -> bool:
         """Clear all objects visible to this scheduler handle."""
+
+    def prefetch_async(self, keys: Sequence[str]) -> Future[int] | None:
+        """Ask the pool to stage keys in its local DRAM, off the caller's thread.
+
+        A hint ahead of a load: keys already in local DRAM or not stored are
+        skipped. The future resolves to the number of keys the pool copied or
+        queued. None means this handle cannot prefetch.
+        """
+        return None
 
     def close(self) -> None:
         """Release scheduler-side resources."""
